@@ -134,7 +134,14 @@ public sealed class LyricService
         }
         var pidText = device.ProductId > 0 ? $"（{device.ModelName} PID 0x{device.ProductId:X4}）" : "";
         Log?.Invoke($"[ok] 像素屏已连接{pidText}");
+        try { Log?.Invoke($"[状态] {device.ReadDeviceState()}"); }
+        catch (Exception ex) { Log?.Invoke($"[warn] 读取像素屏状态失败: {ex.Message}"); }
+        RestoreAiLyricIfClosedByApp(device);
+        if (device.ProductId == HaloPixelDevice.PidAi && device.AiLyric is { Switch: 0 })
+            Log?.Invoke("[提示] 音箱的「情绪歌词」没有打开，屏幕不会显示歌词。请在官方 TempoHub 的「像素屏 → 音乐可视化」里打开一次，之后不必一直开着官方软件。");
         device.SetTextLayout(HaloPixelTextLayout.Center);
+        // 跨 CDP 重连保持，见 HomeScreenTracker
+        var home = new HomeScreenTracker();
 
         try
         {
@@ -186,7 +193,7 @@ public sealed class LyricService
                     await InjectAsync("启动");
 
                     using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    var pollTask = Task.Run(() => PollLoopAsync(cdp, device, sessionCts.Token), sessionCts.Token);
+                    var pollTask = Task.Run(() => PollLoopAsync(cdp, device, home, sessionCts.Token), sessionCts.Token);
 
                     Log?.Invoke("[ok] 轮询已启动，等待播放...");
                     await cdp.Disconnected;
@@ -207,15 +214,44 @@ public sealed class LyricService
         catch (OperationCanceledException) { }
         finally
         {
-            try { device.SetUIModel(HaloPixelUIModel.Clock); Log?.Invoke("[ok] 已停止，像素屏恢复时钟模式。"); }
+            try { device.ShowHome(); Log?.Invoke("[ok] 已停止，像素屏已返回主屏幕。"); }
             catch { }
+            try { SyncAiLyricClosedMark(device); } catch { }
             _cts = null;
             RunningChanged?.Invoke();
         }
     }
 
+    /// <summary>
+    /// AI 版：上次回主屏幕时本软件临时关闭了情绪歌词层，而来歌词恢复之前程序就退出了。
+    /// 启动时按原样式开回来。只恢复本软件自己关掉的，用户自己关的不碰。
+    /// </summary>
+    private void RestoreAiLyricIfClosedByApp(HaloPixelDevice device)
+    {
+        if (device.ProductId != HaloPixelDevice.PidAi || !Settings.AiLyricClosedByApp)
+            return;
+        Settings.AiLyricClosedByApp = false;
+        Settings.Save();
+        try { Log?.Invoke($"[状态] {device.RestoreAiLyric()}"); }
+        catch (Exception ex) { Log?.Invoke($"[warn] 恢复情绪歌词失败: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// 回主屏幕 / 推送文字之后调用：记下 AI 版歌词层当前是否处于「本软件临时关闭」状态，
+    /// 程序若在恢复前退出，下次启动才能负责开回来。
+    /// </summary>
+    private void SyncAiLyricClosedMark(HaloPixelDevice device)
+    {
+        if (device.ProductId != HaloPixelDevice.PidAi)
+            return;
+        if (device.AiLyricSuspended == Settings.AiLyricClosedByApp)
+            return;
+        Settings.AiLyricClosedByApp = device.AiLyricSuspended;
+        Settings.Save();
+    }
+
     /// <summary>进度驱动的显示调度主循环（歌曲时间轴，暂停/seek 天然正确）。</summary>
-    private async Task PollLoopAsync(CdpClient cdp, HaloPixelDevice device, CancellationToken ct)
+    private async Task PollLoopAsync(CdpClient cdp, HaloPixelDevice device, HomeScreenTracker home, CancellationToken ct)
     {
         // 歌词状态
         List<LyricLine>? lines = null;
@@ -227,10 +263,7 @@ public sealed class LyricService
         List<(string Text, double AtMs)>? queue = null;
         int queueIndex = 0;
         double lastPushProgress = -1;
-        // 暂停回时钟
-        var pausedSince = DateTimeOffset.MinValue;
-        var clockRestored = false;
-        var lastPushAt = DateTimeOffset.MinValue;
+        var lastPushAt = DateTimeOffset.MinValue;   // 推送最小间隔（每页至少隔 600ms）
         // 取词失败重试
         var lastFrom = "";
         var fromSince = DateTimeOffset.MinValue;
@@ -301,65 +334,98 @@ public sealed class LyricService
                             Log?.Invoke($"[歌词源] {(from.Length > 0 ? from + " " : "")}{(yrc.Length > 0 ? "yrc" : "LRC")} 共 {lines.Count} 行{(title.Length > 0 ? $" · {title}" : "")}");
                         else if (from == "api-empty" && title.Length > 0 && lastNoLyricTitle != title)
                         {
-                            // 无歌词的歌：显示一次歌名后安静（不再显示任何行）
+                            // 无歌词的歌：显示一次歌名，片刻后返回主屏幕（不再显示任何行）
                             lastNoLyricTitle = title;
                             lastLineText = title;
-                            try { device.ShowText(LyricLogic.TrimToByteBudget(title, 110)); LyricPushed?.Invoke(title); } catch { }
-                            Log?.Invoke($"[无歌词] {title}");
+                            try
+                            {
+                                device.ShowText(LyricLogic.TrimToByteBudget(title, 110));
+                                LyricPushed?.Invoke(title);
+                                home.TextPushed(DateTimeOffset.UtcNow);
+                                SyncAiLyricClosedMark(device);
+                            }
+                            catch { }
+                            Log?.Invoke($"[无歌词] {title}，歌名显示片刻后返回主屏幕");
                         }
                     }
 
-                    // ===== 暂停/停止/无歌词处理：断流或无词 → 3 秒后回时钟 =====
-                    // onPlayProgress 暂停时静默停推（onPause 事件不可靠），progressAt 超时是最可靠的暂停信号；
-                    // 无歌词（api-empty）同理：没有可显示的内容，回时钟比停留旧句/显示文案更自然
+                    // ===== 返回主屏幕：暂停 / 无歌词 3 秒，或同一句歌词 15 秒未更新 =====
+                    // onPlayProgress 暂停时静默停推（onPause 事件不可靠），progressAt 超时是最可靠的暂停信号。
+                    // 何时回、怎么恢复都在 HomeScreenTracker 里（跨 CDP 重连保持）。
                     var streamAlive = playing && progress >= 0 && progressAt > 0
                         && (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - progressAt) < 2000;
                     // 无有效词 = API 完成但无行（api-empty 或数据格式解析失败）
                     var noLyric = lines is null && (from == "api-empty" || from == "api-lrc" || from == "api-yrc");
                     if (lines is not null || noLyric)
                     {
-                        if (!streamAlive || noLyric)
-                        {
-                            if (pausedSince == DateTimeOffset.MinValue) pausedSince = DateTimeOffset.UtcNow;
-                            if (!clockRestored && (DateTimeOffset.UtcNow - pausedSince).TotalSeconds >= 3)
-                            {
-                                try { device.SetUIModel(HaloPixelUIModel.Clock); clockRestored = true; Log?.Invoke("[暂停] 已恢复时钟模式"); } catch { }
-                            }
-                        }
-                        else
-                        {
-                            pausedSince = DateTimeOffset.MinValue;
-                            clockRestored = false;
-                        }
-
-                        // ===== 当前行定位（进度 → 时间轴；流活跃且有歌词时） =====
+                        // 当前行定位（进度 → 时间轴）
+                        LyricLine? current = null;
                         if (streamAlive && lines is not null)
                         {
-                            LyricLine? current = null;
                             foreach (var ln in lines)
                             {
                                 if (ln.StartMs <= progress * 1000 + 0.5) current = ln;
                                 else break;
                             }
+                        }
+
+                        switch (home.Tick(streamAlive, noLyric, DateTimeOffset.UtcNow))
+                        {
+                            case HomeScreenTracker.Step.GoHome:
+                                try
+                                {
+                                    device.ShowHome();
+                                    if (home.Reason == HomeScreenTracker.HomeReason.StaleLine)
+                                        home.MarkStaleLine(playId, current);
+                                    SyncAiLyricClosedMark(device);
+                                    Log?.Invoke(home.Reason switch
+                                    {
+                                        HomeScreenTracker.HomeReason.NoLyric => "[无歌词] 已返回主屏幕",
+                                        HomeScreenTracker.HomeReason.StaleLine =>
+                                            $"[空闲] 歌词超过 {HomeScreenTracker.StaleSeconds:F0} 秒未更新，已返回主屏幕",
+                                        _ => "[暂停] 已返回主屏幕",
+                                    });
+                                }
+                                catch (Exception ex) { Log?.Invoke($"[warn] 返回主屏幕失败: {ex.Message}"); }
+                                break;
+                            case HomeScreenTracker.Step.Resume:
+                                // 从主屏幕恢复播放：立即重推当前句，而不是等下一句
+                                lastLineText = "";
+                                queue = null;
+                                break;
+                        }
+
+                        // ===== 行切换（流活跃且有歌词时） =====
+                        if (streamAlive && lines is not null)
+                        {
                             if (current is not null && current.Text != lastLineText)
                             {
-                                lastLineText = current.Text;
-                                // 行切换：构建显示队列（分页，每页时刻 = 行开始 + 占比×行时长 - 提前量）
-                                var pages = LyricLogic.SplitLyricPages(current.Text, Settings);
-                                var lineDur = current.DurMs > 0 ? current.DurMs : LyricLogic.EstimateHoldMs(current.Text, Settings);
-                                var totalUnits = LyricLogic.DisplayUnits(current.Text);
-                                queue = new List<(string, double)>();
-                                double acc = 0;
-                                foreach (var pg in pages)
+                                if (home.IsStaleLine(playId, current.StartMs))
                                 {
-                                    // 先记时刻再累加：第一页 = 行开始 - 提前量，后续页按前页时长顺延
-                                    // （此前顺序颠倒，第一页被推迟整页时长 = "歌词慢一句"的根源）
-                                    queue.Add((pg, current.StartMs + acc - Settings.PageLeadMs));
-                                    acc += lineDur * LyricLogic.DisplayUnits(pg) / Math.Max(totalUnits, 1);
+                                    // 回主屏幕时屏幕上就是这一句：不重推，等下一行再回来
+                                    lastLineText = current.Text;
+                                    queue = null;
                                 }
-                                queueIndex = 0;
-                                if (pages.Count > 1)
-                                    Log?.Invoke($"[分句] 「{current.Text}」→ {pages.Count} 页（行 {current.StartMs:F0}ms +{lineDur:F0}ms）");
+                                else
+                                {
+                                    lastLineText = current.Text;
+                                    // 行切换：构建显示队列（分页，每页时刻 = 行开始 + 占比×行时长 - 提前量）
+                                    var pages = LyricLogic.SplitLyricPages(current.Text, Settings);
+                                    var lineDur = current.DurMs > 0 ? current.DurMs : LyricLogic.EstimateHoldMs(current.Text, Settings);
+                                    var totalUnits = LyricLogic.DisplayUnits(current.Text);
+                                    queue = new List<(string, double)>();
+                                    double acc = 0;
+                                    foreach (var pg in pages)
+                                    {
+                                        // 先记时刻再累加：第一页 = 行开始 - 提前量，后续页按前页时长顺延
+                                        // （此前顺序颠倒，第一页被推迟整页时长 = "歌词慢一句"的根源）
+                                        queue.Add((pg, current.StartMs + acc - Settings.PageLeadMs));
+                                        acc += lineDur * LyricLogic.DisplayUnits(pg) / Math.Max(totalUnits, 1);
+                                    }
+                                    queueIndex = 0;
+                                    if (pages.Count > 1)
+                                        Log?.Invoke($"[分句] 「{current.Text}」→ {pages.Count} 页（行 {current.StartMs:F0}ms +{lineDur:F0}ms）");
+                                }
                             }
 
                             // ===== 到期推页（进度比对歌曲时间轴） =====
@@ -377,6 +443,8 @@ public sealed class LyricService
                                         LyricPushed?.Invoke(text);
                                         Log?.Invoke($"[歌词]{(queue.Count > 1 ? $"({queueIndex + 1}/{queue.Count})" : "")} {text}");
                                         lastPushAt = DateTimeOffset.UtcNow;
+                                        home.TextPushed(lastPushAt);
+                                        SyncAiLyricClosedMark(device);
                                     }
                                     catch (Exception ex) { Log?.Invoke($"[warn] HID 写入失败: {ex.Message}"); }
                                     queueIndex++;

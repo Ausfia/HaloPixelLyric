@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Windows;
 using HaloPixelLyric.Hid;
 using HaloPixelLyric.Hid.Models;
@@ -13,15 +14,22 @@ public partial class App : Application
         base.OnStartup(e);
 
         // ===== 命令行辅助模式（GUI 之外保留） =====
-        // --clock      仅把像素屏恢复为时钟模式后退出
+        // --clock      返回主屏幕后退出（恢复连接时读到的场景，读取不到则回时钟）
+        // --state      打印像素屏型号与状态后退出（排查用，只读，不改设备）
         // --calibrate  屏宽标定（汉字 4~14；--calibrate en 半角 20~40）
-        if (e.Args.Length > 0 && e.Args[0] == "--clock")
+        if (e.Args.Length > 0 && (e.Args[0] == "--clock" || e.Args[0] == "--state"))
         {
             var device = new HaloPixelDevice();
             if (device.Initialize())
             {
-                device.SetUIModel(HaloPixelUIModel.Clock);
-                Console.WriteLine("[ok] 像素屏已恢复时钟模式");
+                var sw = Stopwatch.StartNew();
+                var state = device.ReadDeviceState();
+                Console.WriteLine($"[状态 {sw.ElapsedMilliseconds}ms] {device.ModelName} PID 0x{device.ProductId:X4}：{state}");
+                if (e.Args[0] == "--clock")
+                {
+                    device.ShowHome();
+                    Console.WriteLine("[ok] 像素屏已返回主屏幕");
+                }
             }
             else
             {

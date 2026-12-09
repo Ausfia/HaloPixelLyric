@@ -34,6 +34,13 @@ public sealed class DisplaySettings
     /// <summary>CDP 调试端口</summary>
     public int CdpPort { get; set; } = 9222;
 
+    /// <summary>
+    /// AI 版（0xA147）：上次「返回主屏幕」是本软件临时关闭了情绪歌词层，
+    /// 且程序在来歌词恢复之前就退出了。下次启动同步时负责按原样式开回来。
+    /// 用户自己在官方 app 里关闭的不在此列——那种情况本软件不替用户打开。
+    /// </summary>
+    public bool AiLyricClosedByApp { get; set; }
+
     private static string SettingsPath =>
         Path.Combine(AppContext.BaseDirectory, "settings.json");
 

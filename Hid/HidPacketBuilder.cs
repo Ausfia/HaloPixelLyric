@@ -27,13 +27,22 @@ public class HidPacketBuilder
     private const int FixedPacketLength = 64;
 
     /// <summary>
-    /// 构造 HID 协议包
+    /// 旧格式文字帧里文本最多能放的 UTF-8 字节数：
+    /// 64 - 帧头 4 - 固定 0x00 1 - 总长 2 - 文本长度 1 - 校验 1 = 55。
+    /// </summary>
+    public const int LegacyTextMaxBytes = 55;
+
+    /// <summary>
+    /// 构造 HID 协议包（旧格式 EC 文字帧）
     /// </summary>
     public static byte[] BuildText(string text)
     {
-        if (text.Length > 50)
-            text = text.Substring(0, 50);
+        // 必须按 UTF-8 字节数截断。原来按「50 个字符」截断：50 个汉字是 150 字节，
+        // 会拼出超过 64 字节的帧，真机写入直接报参数错误，这一条文字（连同后面的分片帧）
+        // 整个发不出去。v1.4.7 上表现为：超过 18 个汉字的歌名不显示。
         var textBytes = Encoding.UTF8.GetBytes(text);
+        if (textBytes.Length > LegacyTextMaxBytes)
+            textBytes = TruncateUtf8(textBytes, LegacyTextMaxBytes);
         var textLen = (byte)textBytes.Length;
         // 有效载荷长度 = TextLen(1) + Text(N) + Checksum(1)
         var totalLen = (ushort)(1 + textLen + 1);
@@ -270,7 +279,6 @@ public class HidPacketBuilder
     /// <summary>
     /// 按官方分片规则构造歌词帧列表：
     /// 每帧 payload 都是 [0x0E, 全文总字节长, 本片字节(≤55B)]，长行分多帧发送而不是截断。
-    /// 分片按 UTF-8 字符边界切分，避免把一个汉字切成两半。
     /// </summary>
     public static List<byte[]> BuildLyricTextChunks(byte deviceType, string text)
     {
@@ -286,7 +294,7 @@ public class HidPacketBuilder
         while (offset < total)
         {
             var size = Math.Min(LyricChunkBytes, total - offset);
-            // 退到 UTF-8 字符边界：0b10xxxxxx 是续字节，不能作为分片起点
+            // 分片起点落在字符边界上，避免把一个汉字切成两半
             while (size > 1 && offset + size < total && (all[offset + size] & 0xC0) == 0x80)
                 size--;
             var chunk = new byte[size];
@@ -295,6 +303,18 @@ public class HidPacketBuilder
             offset += size;
         }
         return frames;
+    }
+
+    /// <summary>把 UTF-8 字节截到不超过 maxBytes，且不留下半个字符。</summary>
+    private static byte[] TruncateUtf8(byte[] bytes, int maxBytes)
+    {
+        var size = Math.Min(maxBytes, bytes.Length);
+        // 0b10xxxxxx 是续字节：截断点落在字符中间时往前退
+        while (size > 0 && (bytes[size] & 0xC0) == 0x80)
+            size--;
+        var cut = new byte[size];
+        Array.Copy(bytes, cut, size);
+        return cut;
     }
 
     private static byte[] BuildLyricPayload(byte[] chunk, int totalLength)
@@ -324,12 +344,8 @@ public class HidPacketBuilder
     /// </summary>
     public const byte MusicModeIndex = 0x00;
 
-    /// <summary>
-    /// 屏幕开关模式（DevicePixelSettingType.SWITCH=3）。AI 版（A147）用它开屏：
-    /// 官方 SoundBoxPixelModel.set_pixel_enable → payload [1, r,g,b, group, 3, 0, 1开/0关, 0]。
-    /// 注意：AI 版实测该 0xEF 帧会关掉显示层（黑屏），实际改用 ED02（见 BuildHzPixelScreenSet）。
-    /// </summary>
-    public const byte SwitchModeIndex = 0x03;
+    /// <summary>场景模式（DevicePixelSettingType.SCENE=1）：回主屏幕时用它恢复设备原有场景。</summary>
+    public const byte SceneModeIndex = 0x01;
 
     /// <summary>
     /// 花再（HZ）/AI 版像素屏设置帧 —— CM_ED02，走 ED 线：
@@ -346,9 +362,24 @@ public class HidPacketBuilder
     /// <summary>AI 版打开显示层帧：ED02 [01, 00, 01]。</summary>
     public static byte[] BuildHzScreenOn() => BuildHzPixelScreenSet(0x01, 0x00, 0x01);
 
-    /// <summary>AI 版歌词开关帧：ED02 [group, 03, 00, 开关, 显示模式]。</summary>
-    public static byte[] BuildHzLyricSwitch(byte modeGroupIndex, bool enabled, byte displayMode = 0x01) =>
+    /// <summary>
+    /// AI 版歌词开关帧：ED02 [group, 03, 00, 开关, 歌词样式]。
+    /// 官方「开启 / 关闭情绪歌词」按钮发的就是它（HzSoundBoxPixelMusicLyricModel 逆向）。
+    /// 最后一个字节是设备状态包 payload[4] 的 lyrics_display_mode，必须原样回填设备回报的值：
+    /// 它的取值编码没有完全吃透（三台 AI 版实测回报都是 0，而官方代码在未取到状态时默认发 1），
+    /// 自行填值会改掉用户在官方 app 里选的歌词动画。
+    /// 本软件不主动替用户开启情绪歌词，只在「回主屏幕」时临时关闭、来歌词时按原样式恢复。
+    /// </summary>
+    public static byte[] BuildHzLyricSwitch(byte modeGroupIndex, bool enabled, byte displayMode) =>
         BuildHzPixelScreenSet(modeGroupIndex, 0x03, 0x00, (byte)(enabled ? 1 : 0), displayMode);
+
+    /// <summary>
+    /// 像素屏状态查询帧（CM_EE）。旧款 / 强化版应答 payload =
+    /// [action, r, g, b, mode_group_index, mode_index, opt0..opt5]（官方 pixel_screen_parse），
+    /// mode_index=1 时 opt0 是当前场景模板（0 = 时钟）。
+    /// AI 版对同一查询回的是 ED 01 状态包，见 HaloPixelDevice.ReadDeviceState。
+    /// </summary>
+    public static byte[] BuildPixelStateQuery() => BuildOfficialFrame(0xEC, 0xEE, []);
 
     public static byte[] BuildPixelModeSet(byte deviceType, byte action, byte modeIndex,
         byte opt0, byte opt1, byte opt2)
@@ -360,4 +391,13 @@ public class HidPacketBuilder
         };
         return BuildOfficialFrame(deviceType, 0xEF, payload);
     }
+
+    /// <summary>
+    /// 场景恢复帧（旧款 / 强化版回主屏幕用）：CM_EF action=2，切回场景模式并指定模板。
+    /// payload = [2, r, g, b, group, SCENE(1), template, 0xFF, 0xFF]，颜色 / 分组 / 模板
+    /// 取自连接时读到的设备状态，因此回到的是设备原本的场景，而不是一律改成时钟。
+    /// 模板 0 = 时钟。
+    /// </summary>
+    public static byte[] BuildPixelSceneSet(byte r, byte g, byte b, byte group, byte template) =>
+        BuildOfficialFrame(0xEC, 0xEF, [0x02, r, g, b, group, SceneModeIndex, template, 0xFF, 0xFF]);
 }
